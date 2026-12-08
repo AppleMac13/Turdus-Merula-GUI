@@ -90,7 +90,7 @@ struct ContentView: View {
                         .frame(height: 32)
                 }
 
-                ClassicBlueButton(title: "关于 Turdus Merula GUI", action: {})
+                ClassicBlueButton(title: "关于 Turdus Merula GUI", action: showAbout)
                     .frame(maxWidth: .infinity)
                     .frame(height: 32)
             }
@@ -183,6 +183,13 @@ struct ContentView: View {
                 message: message
             )
         }
+    }
+
+    private func showAbout() {
+        messageAlert = MessageAlert(
+            title: "关于 Turdus Merula GUI",
+            message: "本项目仅做前端UI，后段二进制文件版权仍然归属原作者，本项目地址:www.github.com/AppleMac13/Turdus-Merula-GUI/"
+        )
     }
 
     private func showDFUGuide() {
