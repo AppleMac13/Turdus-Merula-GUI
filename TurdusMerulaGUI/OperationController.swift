@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import Foundation
 
@@ -16,6 +17,11 @@ final class OperationController: ObservableObject {
     private var pendingStatus: String?
     private var pendingProgress: Double?
     private var updateScheduled = false
+
+    // 保留最近若干行日志，用于失败后归因分析
+    private let recentLinesLock = NSLock()
+    private var recentLines: [String] = []
+    private static let maxRecentLines = 300
 
     private static let percentageRegex = try! NSRegularExpression(
         pattern: "([0-9]{1,3}(?:\\.[0-9]+)?)\\s*%"
@@ -50,6 +56,9 @@ final class OperationController: ObservableObject {
         handledBootRunID = nil
         pendingStatus = nil
         pendingProgress = nil
+        recentLinesLock.lock()
+        recentLines.removeAll()
+        recentLinesLock.unlock()
         isRunning = true
         progress = nil
         statusText = "正在执行: \(title)"
@@ -89,7 +98,12 @@ final class OperationController: ObservableObject {
                     self.statusText = "\(title)完成"
                     onSuccess?()
                 } else {
-                    self.statusText = "\(title)失败，退出码: \(status)"
+                    let analysis = FailureAnalyzer.analyze(
+                        exitCode: status,
+                        lines: self.snapshotRecentLines()
+                    )
+                    self.statusText = "\(title)失败：\(analysis.summary)"
+                    self.showFailureAlert(title: title, analysis: analysis)
                 }
             }
         }
@@ -165,6 +179,13 @@ final class OperationController: ObservableObject {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanLine.isEmpty else { return }
 
+        recentLinesLock.lock()
+        recentLines.append(cleanLine)
+        if recentLines.count > Self.maxRecentLines {
+            recentLines.removeFirst(recentLines.count - Self.maxRecentLines)
+        }
+        recentLinesLock.unlock()
+
         if cleanLine == "__TURDUS_BOOT_UPDATED__" {
             DispatchQueue.main.async {
                 self.handleBootUpdated(runID: runID)
@@ -216,6 +237,94 @@ final class OperationController: ObservableObject {
                 self.progress = progress
                 self.pendingProgress = nil
             }
+        }
+    }
+
+    private func snapshotRecentLines() -> [String] {
+        recentLinesLock.lock()
+        defer { recentLinesLock.unlock() }
+        return recentLines
+    }
+
+    private func showFailureAlert(title: String, analysis: FailureAnalyzer.Analysis) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "\(title)失败"
+        alert.informativeText = analysis.detail
+        alert.addButton(withTitle: "好")
+        alert.runModal()
+    }
+}
+
+/// 根据退出码和日志关键字推断失败原因。
+/// 说明：内置工具基于 idevicerestore，失败时统一 `return -1`，
+/// 在 shell 里表现为退出码 255，因此退出码本身无法区分原因，
+/// 必须结合日志内容判断。
+enum FailureAnalyzer {
+    struct Analysis {
+        let summary: String
+        let detail: String
+    }
+
+    static func analyze(exitCode: Int32, lines: [String]) -> Analysis {
+        let text = lines.joined(separator: "\n")
+
+        func matches(_ keywords: [String]) -> Bool {
+            keywords.contains { text.localizedCaseInsensitiveContains($0) }
+        }
+
+        // 按“原因最明确”到“最笼统”的顺序匹配
+        if matches(["might be corrupt", "Unable to extract", "checksum", "Invalid IPSW"]) {
+            return Analysis(
+                summary: "IPSW 文件可能损坏",
+                detail: "工具无法从 IPSW 中解析所需组件。请确认文件完整、未中断下载，建议重新下载对应型号和版本的 IPSW 后重试。\n\n退出码: \(exitCode)"
+            )
+        }
+
+        if matches(["personalization failed", "Could not personalize", "Unable to personalize", "IMG4"]) {
+            return Analysis(
+                summary: "镜像签名失败，设备可能未真正进入 pwnDFU",
+                detail: "设备拒绝了签名后的镜像。常见原因：设备未处于 pwnDFU（只是普通 DFU）、设备型号不受 checkm8 支持（A12 及以上，如 iPhone XR/XS/11 系列）、或该固件版本无法在当前设备上降级。\n\n请确认屏幕全黑并被识别为 DFU，且设备为 A7–A11。\n\n退出码: \(exitCode)"
+            )
+        }
+
+        if matches(["local shsh not selected", "SHSH", "shsh2", "blob"]) {
+            return Analysis(
+                summary: "SHSH 缺失或不匹配",
+                detail: "未能加载与目标固件匹配的 SHSH/SHSH2。请确认选择的 SHSH 与设备 ECID、目标固件版本完全对应。\n\n退出码: \(exitCode)"
+            )
+        }
+
+        if matches(["Unable to discover device mode", "make sure a device is attached", "Could not open device", "device disconnected", "Unable to discover device type"]) {
+            return Analysis(
+                summary: "未检测到设备或连接中断",
+                detail: "工具在关键阶段找不到设备。请检查数据线、USB 接口，确认设备处于正确模式后重试。\n\n退出码: \(exitCode)"
+            )
+        }
+
+        if matches(["Could not fetch list of signed firmwares", "not signed", "no longer being signed"]) {
+            return Analysis(
+                summary: "目标固件已停止签名",
+                detail: "苹果已关闭该版本的签名。使用证书降级需要有效的 SHSH；无证书降级只能用于 A7–A11 设备。\n\n退出码: \(exitCode)"
+            )
+        }
+
+        switch exitCode {
+        case 137:
+            return Analysis(
+                summary: "进程被系统强制结束",
+                detail: "进程收到 SIGKILL，通常是内存不足或被手动终止。建议关闭其他程序后重试。\n\n退出码: 137"
+            )
+        case 1:
+            return Analysis(
+                summary: "参数错误",
+                detail: "工具收到的参数不正确，请确认 IPSW / SHSH 选择无误。\n\n退出码: 1"
+            )
+        default:
+            return Analysis(
+                summary: "执行失败（退出码 \(exitCode)）",
+                detail: "工具返回了通用失败码，无法从退出码本身判断具体原因。请打开日志窗口查看最后几行输出定位问题。\n\n退出码: \(exitCode)"
+            )
         }
     }
 }
