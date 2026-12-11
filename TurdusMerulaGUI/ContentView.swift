@@ -12,7 +12,6 @@ struct ContentView: View {
     @State private var recoveryOperationInProgress = false
     @ObservedObject var deviceDetector: DeviceDetector
     @ObservedObject private var operation = OperationController.shared
-    @ObservedObject private var logs = LogStore.shared
 
     var body: some View {
         VStack(spacing: 12) {
@@ -31,7 +30,7 @@ struct ContentView: View {
                     Text("Turdus Merula GUI")
                         .font(.system(size: 21, weight: .bold))
 
-                    Text("by Github AppleMac13")
+                    Text("by Github appstor678")
                         .font(.system(size: 12))
                         .foregroundColor(.secondary)
                 }
@@ -114,19 +113,11 @@ struct ContentView: View {
                     NativeProgressBar(value: operation.progress)
                         .frame(height: 12)
                 }
-
-                LogTextView(text: logs.text)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .border(Color(NSColor.separatorColor), width: 1)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .frame(minHeight: 150)
-            .onAppear {
-                logs.startMonitoring()
-            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(16)
-        .frame(width: 520, height: 580)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(Color(NSColor.windowBackgroundColor))
         .alert(item: $messageAlert) { item in
             Alert(
@@ -188,7 +179,7 @@ struct ContentView: View {
     private func showAbout() {
         messageAlert = MessageAlert(
             title: "关于 Turdus Merula GUI",
-            message: "本项目仅做前端UI，后段二进制文件版权仍然归属原作者，本项目地址:www.github.com/AppleMac13/Turdus-Merula-GUI/"
+            message: "本项目仅做前端UI，后段二进制文件版权仍然归属原作者，本项目地址:www.github.com/appstor678/Turdus-Merula-GUI"
         )
     }
 

@@ -12,6 +12,11 @@ final class OperationController: ObservableObject {
     private var runID: UUID?
     private var handledBootRunID: UUID?
 
+    // 状态更新节流，避免刷机输出密集时每行都触发一次 SwiftUI 重绘
+    private var pendingStatus: String?
+    private var pendingProgress: Double?
+    private var updateScheduled = false
+
     private static let percentageRegex = try! NSRegularExpression(
         pattern: "([0-9]{1,3}(?:\\.[0-9]+)?)\\s*%"
     )
@@ -20,7 +25,8 @@ final class OperationController: ObservableObject {
     func start(
         scriptURL: URL,
         title: String,
-        removeScriptOnCompletion: Bool = false
+        removeScriptOnCompletion: Bool = false,
+        onSuccess: (() -> Void)? = nil
     ) -> Bool {
         guard process == nil else {
             statusText = "已有操作正在运行"
@@ -42,6 +48,8 @@ final class OperationController: ObservableObject {
         process = task
         runID = currentRunID
         handledBootRunID = nil
+        pendingStatus = nil
+        pendingProgress = nil
         isRunning = true
         progress = nil
         statusText = "正在执行: \(title)"
@@ -79,6 +87,7 @@ final class OperationController: ObservableObject {
                 if status == 0 {
                     self.progress = 1
                     self.statusText = "\(title)完成"
+                    onSuccess?()
                 } else {
                     self.statusText = "\(title)失败，退出码: \(status)"
                 }
@@ -176,9 +185,36 @@ final class OperationController: ObservableObject {
         DispatchQueue.main.async {
             guard self.runID == runID else { return }
             if let parsedProgress = parsedProgress {
-                self.progress = parsedProgress
+                self.scheduleUpdate(status: nil, progress: parsedProgress)
             } else {
-                self.statusText = cleanLine
+                self.scheduleUpdate(status: cleanLine, progress: nil)
+            }
+        }
+    }
+
+    /// 把高频状态更新合并到每 0.1 秒最多一次
+    private func scheduleUpdate(status: String?, progress: Double?) {
+        if let status = status {
+            pendingStatus = status
+        }
+        if let progress = progress {
+            pendingProgress = progress
+        }
+
+        guard !updateScheduled else { return }
+        updateScheduled = true
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            guard let self = self else { return }
+            self.updateScheduled = false
+
+            if let status = self.pendingStatus {
+                self.statusText = status
+                self.pendingStatus = nil
+            }
+            if let progress = self.pendingProgress {
+                self.progress = progress
+                self.pendingProgress = nil
             }
         }
     }

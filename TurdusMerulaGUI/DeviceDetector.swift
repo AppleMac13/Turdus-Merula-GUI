@@ -153,27 +153,48 @@ final class DeviceDetector: ObservableObject {
         )
     }
 
-    private static func run(_ executable: URL, arguments: [String]) -> String? {
+    private static func run(
+        _ executable: URL,
+        arguments: [String],
+        timeout: TimeInterval = 8
+    ) -> String? {
         let process = Process()
         let outputPipe = Pipe()
-        let errorPipe = Pipe()
 
         process.executableURL = executable
         process.arguments = arguments
         process.currentDirectoryURL = executable.deletingLastPathComponent()
         process.standardOutput = outputPipe
-        process.standardError = errorPipe
+        process.standardError = FileHandle.nullDevice
+
+        // 必须在独立线程读取管道，否则输出超过管道缓冲（约 64 KB）时
+        // 子进程会阻塞在写入上永远不退出，导致检测永久挂起。
+        var collected = Data()
+        let readGroup = DispatchGroup()
+        readGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            collected = outputPipe.fileHandleForReading.readDataToEndOfFile()
+            readGroup.leave()
+        }
 
         do {
             try process.run()
         } catch {
+            try? outputPipe.fileHandleForWriting.close()
+            _ = readGroup.wait(timeout: .now() + 0.5)
             return nil
+        }
+
+        // 超时则强制结束进程，避免设备无响应时检测线程被长期占用。
+        if readGroup.wait(timeout: .now() + timeout) == .timedOut {
+            kill(process.processIdentifier, SIGKILL)
+            try? outputPipe.fileHandleForWriting.close()
+            _ = readGroup.wait(timeout: .now() + 1)
         }
 
         process.waitUntilExit()
         guard process.terminationStatus == 0 else { return nil }
 
-        let data = outputPipe.fileHandleForReading.readDataToEndOfFile()
-        return String(decoding: data, as: UTF8.self)
+        return String(decoding: collected, as: UTF8.self)
     }
 }

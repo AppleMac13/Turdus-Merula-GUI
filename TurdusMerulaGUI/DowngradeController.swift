@@ -40,7 +40,8 @@ enum DowngradeController {
             title: "无证书降级",
             ipsw: ipsw,
             arguments: ["-o"],
-            bootTemplate: bootTemplate
+            bootTemplate: bootTemplate,
+            onSuccess: showTetheredBootGuide
         )
     }
 
@@ -68,7 +69,8 @@ enum DowngradeController {
         title: String,
         ipsw: URL,
         arguments: [String],
-        bootTemplate: String? = nil
+        bootTemplate: String? = nil,
+        onSuccess: (() -> Void)? = nil
     ) {
         guard let resourceDirectory = Bundle.main.resourceURL?
             .appendingPathComponent("TurdusMerula", isDirectory: true) else {
@@ -176,11 +178,24 @@ enum DowngradeController {
         let started = OperationController.shared.start(
             scriptURL: scriptURL,
             title: title,
-            removeScriptOnCompletion: true
+            removeScriptOnCompletion: true,
+            onSuccess: onSuccess
         )
         if !started {
             showError(OperationController.shared.statusText)
         }
+    }
+
+    /// 不完美降级完成后的提示，并打开访达定位到用户根目录
+    private static func showTetheredBootGuide() {
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "降级完成"
+        alert.informativeText = "引导文件位于 ~/boot.command"
+        alert.addButton(withTitle: "好")
+        alert.runModal()
+
+        NSWorkspace.shared.open(FileManager.default.homeDirectoryForCurrentUser)
     }
 
     private static func makeBootTemplate() -> String? {

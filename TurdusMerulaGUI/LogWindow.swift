@@ -5,10 +5,21 @@ import SwiftUI
 final class LogStore: ObservableObject {
     static let shared = LogStore()
 
+    /// 内存中保留的最大字符数，超出后丢弃头部，避免无限增长拖垮主线程
+    private static let maxCharacters = 300_000
+    /// 首页日志视图只渲染尾部这一段，降低每次重建的开销
+    private static let tailCharacters = 40_000
+    /// 日志批量合并刷新间隔
+    private static let flushInterval: TimeInterval = 0.1
+
     @Published private(set) var text = ""
+    @Published private(set) var tailText = ""
     let logURL: URL
 
     private var fileHandle: FileHandle?
+    private let bufferLock = NSLock()
+    private var pendingBuffer = ""
+    private var flushScheduled = false
 
     private init() {
         let libraryURL = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
@@ -30,8 +41,10 @@ final class LogStore: ObservableObject {
             _ = FileManager.default.createFile(atPath: logURL.path, contents: Data())
         }
 
-        text = ((try? String(contentsOf: logURL, encoding: .utf8)) ?? "")
+        // 只读取文件尾部，日志文件很大时也不会在启动时卡住主线程
+        text = Self.readTail(of: logURL, maxCharacters: Self.maxCharacters)
             .replacingOccurrences(of: "\r", with: "\n")
+        tailText = String(text.suffix(Self.tailCharacters))
         guard let handle = FileHandle(forReadingAtPath: logURL.path) else { return }
 
         fileHandle = handle
@@ -42,9 +55,7 @@ final class LogStore: ObservableObject {
 
             let chunk = String(decoding: data, as: UTF8.self)
                 .replacingOccurrences(of: "\r", with: "\n")
-            DispatchQueue.main.async {
-                self?.text += chunk
-            }
+            self?.enqueue(chunk)
         }
     }
 
@@ -52,15 +63,65 @@ final class LogStore: ObservableObject {
         stopMonitoring()
         createLogDirectory()
         try? Data().write(to: logURL)
+
+        bufferLock.lock()
+        pendingBuffer = ""
+        bufferLock.unlock()
+
         text = ""
+        tailText = ""
         startMonitoring()
     }
 
     func append(_ message: String) {
-        text += message
-        if !message.hasSuffix("\n") {
-            text += "\n"
+        enqueue(message.hasSuffix("\n") ? message : message + "\n")
+    }
+
+    /// 累积日志并按固定间隔批量提交到主线程，避免每行都触发一次 UI 重绘
+    private func enqueue(_ chunk: String) {
+        bufferLock.lock()
+        pendingBuffer += chunk
+        let shouldSchedule = !flushScheduled
+        flushScheduled = true
+        bufferLock.unlock()
+
+        guard shouldSchedule else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.flushInterval) { [weak self] in
+            self?.flush()
         }
+    }
+
+    private func flush() {
+        bufferLock.lock()
+        let chunk = pendingBuffer
+        pendingBuffer = ""
+        flushScheduled = false
+        bufferLock.unlock()
+
+        guard !chunk.isEmpty else { return }
+
+        var merged = text + chunk
+        if merged.count > Self.maxCharacters {
+            merged = String(merged.suffix(Self.maxCharacters))
+        }
+        text = merged
+        tailText = String(merged.suffix(Self.tailCharacters))
+    }
+
+    private static func readTail(of url: URL, maxCharacters: Int) -> String {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return "" }
+        defer { try? handle.close() }
+
+        let size = handle.seekToEndOfFile()
+        let maxBytes = UInt64(maxCharacters) * 4
+        let offset = size > maxBytes ? size - maxBytes : 0
+        handle.seek(toFileOffset: offset)
+
+        var string = String(decoding: handle.readDataToEndOfFile(), as: UTF8.self)
+        if string.count > maxCharacters {
+            string = String(string.suffix(maxCharacters))
+        }
+        return string
     }
 
     private func createLogDirectory() {
@@ -153,16 +214,30 @@ struct LogTextView: NSViewRepresentable {
         update(textView)
     }
 
-    private func update(_ textView: NSTextView) {
-        guard textView.string != text else { return }
+    private static let attributes: [NSAttributedString.Key: Any] = [
+        .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .regular),
+        .foregroundColor: NSColor.textColor
+    ]
 
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .regular),
-            .foregroundColor: NSColor.textColor
-        ]
-        textView.textStorage?.setAttributedString(
-            NSAttributedString(string: text, attributes: attributes)
-        )
+    private func update(_ textView: NSTextView) {
+        let current = textView.string
+        guard current != text else { return }
+
+        guard let storage = textView.textStorage else { return }
+
+        // 日志是追加式增长，只把新增部分拼进 textStorage；
+        // 只有内容被整体替换（例如日志被截断头部）时才全量重建。
+        if text.hasPrefix(current) {
+            let addition = String(text.dropFirst(current.count))
+            storage.append(
+                NSAttributedString(string: addition, attributes: Self.attributes)
+            )
+        } else {
+            storage.setAttributedString(
+                NSAttributedString(string: text, attributes: Self.attributes)
+            )
+        }
+
         textView.scrollToEndOfDocument(nil)
     }
 }
