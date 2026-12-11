@@ -208,9 +208,35 @@ final class OperationController: ObservableObject {
             if let parsedProgress = parsedProgress {
                 self.scheduleUpdate(status: nil, progress: parsedProgress)
             } else {
-                self.scheduleUpdate(status: cleanLine, progress: nil)
+                self.scheduleUpdate(status: Self.friendlyStatus(for: cleanLine), progress: nil)
             }
         }
+    }
+
+    /// 把工具的原始英文日志行映射成给用户看的中文状态提示；
+    /// 没有命中映射的行保持原样显示。
+    private static func friendlyStatus(for line: String) -> String {
+        if line.hasPrefix("Downloading ") {
+            return "解压固件中....."
+        }
+        if line.contains("iBSS") {
+            return "正在发送iBSS"
+        }
+        if line.contains("iBEC") {
+            return "正在发送iBEC"
+        }
+        if line.contains("Cryptex") {
+            return "正在发送系统镜像（Cryptex）..."
+        }
+        // Sending RestoreRamDisk (123738893 bytes)... → 正在发送 RestoreRamDisk...
+        if line.hasPrefix("Sending ") {
+            var name = String(line.dropFirst("Sending ".count))
+            if let idx = name.firstIndex(of: " ") {
+                name = String(name[..<idx])
+            }
+            return "正在发送 \(name)..."
+        }
+        return line
     }
 
     /// 把高频状态更新合并到每 0.1 秒最多一次
@@ -287,6 +313,28 @@ enum FailureAnalyzer {
                     "3. USB 连接不稳定，更换数据线或 USB 接口后重试。\n\n" +
                     "请手动重新进入 DFU 模式后再试。\n\n" +
                     "错误码: \(err.code) (\(err.name))\n退出码: \(exitCode)"
+            )
+        }
+
+        // 2) 精确匹配的错误文案，优先级高于通用关键字匹配
+        if matches(["Could not make sure this firmware is suitable for the current device. Refusing to continue"]) {
+            return Analysis(
+                summary: "固件与当前机型不匹配",
+                detail: "固件与当前机型不匹配"
+            )
+        }
+
+        if matches(["ipsw cannot be opened"]) {
+            return Analysis(
+                summary: "固件损坏",
+                detail: "固件已损坏，请重新下载"
+            )
+        }
+
+        if matches(["You need to put your device into pwned DFU mode to use downgrade mode."]) {
+            return Analysis(
+                summary: "请将设备进入 pwnDFU 模式",
+                detail: "请将你的设备进入 pwnDFU 模式"
             )
         }
 
