@@ -273,6 +273,23 @@ enum FailureAnalyzer {
             keywords.contains { text.localizedCaseInsensitiveContains($0) }
         }
 
+        // 1) 优先识别 turdusra1n 输出的明确错误码：
+        //    "ERROR_CODE: 27 (PWN_STAGE_SETUP_FAILED)"
+        //    这类错误来自 checkm8 漏洞利用阶段，原因最明确。
+        if let err = extractErrorInfo(from: text) {
+            let stage = pwnStageName(err.name)
+            let reasonPart = err.reason.map { "（\($0)）" } ?? ""
+            return Analysis(
+                summary: "\(stage)失败\(reasonPart)",
+                detail: "checkm8 漏洞利用在「\(stage)」阶段失败\(reasonPart)。设备响应异常，常见原因：\n\n" +
+                    "1. 设备未真正进入 DFU 模式——请确认屏幕全黑，且被识别为 DFU 设备；\n" +
+                    "2. 设备型号不在 checkm8 支持范围——仅支持 A7–A11（iPhone 5s ~ iPhone X），A12 及以上（XR/XS/11 及之后）无法利用；\n" +
+                    "3. USB 连接不稳定，更换数据线或 USB 接口后重试。\n\n" +
+                    "请手动重新进入 DFU 模式后再试。\n\n" +
+                    "错误码: \(err.code) (\(err.name))\n退出码: \(exitCode)"
+            )
+        }
+
         // 按“原因最明确”到“最笼统”的顺序匹配
         if matches(["might be corrupt", "Unable to extract", "checksum", "Invalid IPSW"]) {
             return Analysis(
@@ -325,6 +342,38 @@ enum FailureAnalyzer {
                 summary: "执行失败（退出码 \(exitCode)）",
                 detail: "工具返回了通用失败码，无法从退出码本身判断具体原因。请打开日志窗口查看最后几行输出定位问题。\n\n退出码: \(exitCode)"
             )
+        }
+    }
+
+    // 解析 "ERROR_CODE: 27 (PWN_STAGE_SETUP_FAILED)"，并尝试提取同行的 "reason: xxx"
+    private static func extractErrorInfo(from text: String) -> (code: Int, name: String, reason: String?)? {
+        guard let range = text.range(of: "ERROR_CODE:", options: .caseInsensitive) else { return nil }
+        let after = text[range.upperBound...].drop(while: { $0 == " " })
+        let numStr = after.prefix(while: { $0.isNumber })
+        guard let code = Int(numStr) else { return nil }
+        let rest = after.dropFirst(numStr.count)
+        guard let open = rest.firstIndex(of: "("),
+              let close = rest.firstIndex(of: ")"),
+              open < close else { return nil }
+        let name = String(rest[rest.index(after: open)..<close])
+
+        var reason: String? = nil
+        if let rRange = text.range(of: "reason: ", options: .caseInsensitive) {
+            let rAfter = text[rRange.upperBound...]
+            let raw = rAfter.prefix(while: { $0 != "\n" && $0 != ")" && $0 != "\r" })
+            reason = String(raw).trimmingCharacters(in: .whitespaces)
+        }
+        return (code, name, reason)
+    }
+
+    // 把 PWN_STAGE_* 名称翻译成中文阶段名；未知名称原样返回
+    private static func pwnStageName(_ name: String) -> String {
+        switch name {
+        case "PWN_STAGE_RESET_FAILED":   return "DFU 重置阶段"
+        case "PWN_STAGE_SETUP_FAILED":   return "漏洞利用设置阶段"
+        case "PWN_STAGE_TRIGGER_FAILED": return "触发 checkm8 漏洞阶段"
+        case "PWN_STAGE_DONE_FAILED":    return "漏洞利用完成阶段"
+        default:                         return name
         }
     }
 }
